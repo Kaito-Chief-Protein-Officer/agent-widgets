@@ -1684,9 +1684,9 @@ def compact_bytes(value):
 
 # --- merged pull requests ----------------------------------------------------
 #
-# One search call answers both questions the card asks: the rolling 24h count
-# and the daily histogram. Buckets are built from the returned items rather
-# than from `total_count`, because a count cannot be split into days.
+# One list of merge times answers both questions the card asks: the rolling 24h
+# count and the daily histogram. The list is kept on disk and each poll only
+# asks GitHub for what is new, so a busy week costs no more than a quiet one.
 
 GITHUB_SEARCH_URL = "https://api.github.com/search/issues"
 GITHUB_API_VERSION = "2022-11-28"
@@ -1696,10 +1696,12 @@ GITHUB_API_VERSION = "2022-11-28"
 PR_SCOPE = "author:@me"
 PR_WINDOW_DAYS = 7
 PR_PAGE_SIZE = 100
-# 300 merges inside the query window. Ordered newest-first, so overflowing
-# drops the oldest days and never the 24h figure — and it warns rather than
-# quietly reading low.
-PR_MAX_PAGES = 3
+# GitHub serves at most this many results per search, however far it is paged.
+PR_SEARCH_LIMIT = 1000
+PR_HISTORY_FILE = os.path.join(CONFIG_DIR, "pr-history.json")
+# Each poll re-reads this much before the last one, because a merge can take a
+# while to appear in GitHub's search index.
+PR_SYNC_OVERLAP = 86400
 # gh stores the token in the login keychain; PATH is not inherited from the
 # shell when launchd starts the panel, so the binary is looked up by hand.
 GH_CANDIDATES = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]
@@ -1731,46 +1733,88 @@ def zulu_to_epoch(value):
     return iso_to_epoch(value[:-1] + "+00:00" if value.endswith("Z") else value)
 
 
+def search_prs(headers, terms, per_page=PR_PAGE_SIZE, page=1):
+    # Oldest-created first, so a PR updated mid-read cannot change pages.
+    query = urllib.parse.quote(f"is:pr {PR_SCOPE} {terms}")
+    return get_json(
+        f"{GITHUB_SEARCH_URL}?q={query}&advanced_search=true"
+        f"&sort=created&order=asc&per_page={per_page}&page={page}",
+        headers,
+    )
+
+
+def search_merged(headers, start, end):
+    """PRs merged between two epochs, as {id: merge epoch}.
+
+    Also returns whether GitHub handed over everything it counted. A range
+    holding more than one search can serve is split in half until it fits.
+    """
+    bounds = "..".join(
+        datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for epoch in (start, end)
+    )
+    found = {}
+    complete = True
+    for page in range(1, PR_SEARCH_LIMIT // PR_PAGE_SIZE + 1):
+        data = search_prs(headers, f"is:merged merged:{bounds}", page=page)
+        total = data.get("total_count") or 0
+        if total > PR_SEARCH_LIMIT and end - start > 1:
+            middle = (start + end) // 2
+            early, early_complete = search_merged(headers, start, middle)
+            late, late_complete = search_merged(headers, middle, end)
+            return {**early, **late}, early_complete and late_complete
+        for item in data.get("items") or []:
+            merged_at = (item.get("pull_request") or {}).get("merged_at")
+            epoch = zulu_to_epoch(merged_at) or zulu_to_epoch(item.get("closed_at"))
+            if epoch:
+                found[str(item["id"])] = epoch
+        complete = complete and not data.get("incomplete_results")
+        if page * PR_PAGE_SIZE >= total:
+            break
+    return found, complete and len(found) >= total
+
+
+def merged_prs(headers, now):
+    """Every known merge as {id: epoch}, after adding what is new to the history."""
+    history = read_json(PR_HISTORY_FILE) or {}
+    if history.get("scope") != PR_SCOPE:
+        history = {"scope": PR_SCOPE, "since": None, "synced_to": None, "merged": {}}
+
+    # The buckets are local days, so one extra day covers the first column
+    # whatever the hour.
+    window_start = now - (PR_WINDOW_DAYS + 1) * 86400
+    covered = history["synced_to"] and history["since"] <= window_start
+    start = history["synced_to"] - PR_SYNC_OVERLAP if covered else window_start
+
+    found, complete = search_merged(headers, start, now)
+    history["merged"].update(found)
+    if complete:
+        history["since"] = min(history["since"] or start, start)
+        history["synced_to"] = now
+    else:
+        # The sync point stays put, so the next poll reads this range again.
+        warn("prs: GitHub returned a partial list; recent days may read low")
+    write_json(PR_HISTORY_FILE, history)
+    return history["merged"]
+
+
 def fetch_prs():
     token = github_token()
     if not token:
         raise HttpError(401)
 
-    # The query window is UTC dates but the buckets are local days, because the
-    # chart's columns have to be the user's days. One extra day of slack covers
-    # the offset in either direction.
-    since = datetime.fromtimestamp(
-        time.time() - (PR_WINDOW_DAYS + 1) * 86400, tz=timezone.utc
-    ).date()
-    query = urllib.parse.quote(f"is:pr is:merged {PR_SCOPE} merged:>={since}")
+    now = int(time.time())
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": GITHUB_API_VERSION,
     }
+    stamps = list(merged_prs(headers, now).values())
+    open_count, queued_count = (
+        search_prs(headers, f"{terms} archived:false", per_page=1).get("total_count")
+        for terms in ("is:open", "is:open is:queued")
+    )
 
-    stamps = []
-    truncated = False
-    for page in range(1, PR_MAX_PAGES + 1):
-        data = get_json(
-            f"{GITHUB_SEARCH_URL}?q={query}&advanced_search=true"
-            f"&sort=updated&order=desc&per_page={PR_PAGE_SIZE}&page={page}",
-            headers,
-        )
-        items = data.get("items") or []
-        for item in items:
-            merged_at = (item.get("pull_request") or {}).get("merged_at")
-            epoch = zulu_to_epoch(merged_at) or zulu_to_epoch(item.get("closed_at"))
-            if epoch:
-                stamps.append(epoch)
-        if len(items) < PR_PAGE_SIZE:
-            break
-        if page == PR_MAX_PAGES and (data.get("total_count") or 0) > PR_MAX_PAGES * PR_PAGE_SIZE:
-            truncated = True
-    if truncated:
-        warn(f"prs: capped at {PR_MAX_PAGES * PR_PAGE_SIZE}; older days read low")
-
-    now = time.time()
     merged_24h = sum(1 for epoch in stamps if epoch >= now - 86400)
 
     # Local calendar days, oldest first, today last. Days with no merges are
@@ -1794,6 +1838,8 @@ def fetch_prs():
         "merged_window": sum(day["count"] for day in days),
         "days": days,
         "last_merged_at": max(stamps) if stamps else None,
+        "open_count": open_count,
+        "queued_count": queued_count,
         "meters": [],
         "state": "ok",
     }

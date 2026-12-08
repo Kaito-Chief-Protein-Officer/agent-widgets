@@ -112,13 +112,14 @@ can still be coloured later. Changing this rule re-seeds the palette once.
 ## Merge history colour
 
 An absolute ladder: **under 10 is red**, the middle stays ordinary cyan, **over
-20 goes neon green** and **over 30 goes violet and sparkles**. Height still says
-how a day compares to the week's peak, so colour is free to say something else
-— which days were genuinely big ones and which barely moved.
+20 goes neon green**, **over 30 violet**, **over 50 electric blue** and **over 75
+gold**. Columns sparkle from violet up. Height still says how a day compares to
+the week's peak, so colour is free to say something else — which days were
+genuinely big ones and which barely moved.
 
 Today is judged on the same scale as the rest, so it starts red and climbs
 through the day; its column carries the cursor marking it as the one not yet
-comparable to the six beside it. Neither neon nor violet carries status
+comparable to the six beside it. None of the four reward colours carries status
 anywhere else on the panel, so they cannot be confused with the amber and
 magenta that do.
 
@@ -573,26 +574,37 @@ Two instruments off one source: **PRs merged in the last rolling 24 hours**, and
 a **seven-column histogram of the last seven days**. It sits under the quota
 column on purpose — the budget above it is what paid for the merges below it.
 
-One GitHub search answers both. `total_count` alone cannot, because a count
-does not split into days, so the buckets are built from the returned items:
+Both come from one list of merge times, kept in `pr-history.json`. Each poll
+asks GitHub only for what has merged since the last one, adds it to the list and
+counts from there:
 
 ```
 GET https://api.github.com/search/issues
-    ?q=is:pr is:merged author:@me merged:>=<date>
-    &advanced_search=true&sort=updated&order=desc&per_page=100
+    ?q=is:pr is:merged author:@me merged:<last sync - 1 day>..<now>
+    &advanced_search=true&sort=created&order=asc&per_page=100
 ```
 
 - **Scope** is `PR_SCOPE` in `collect.py`, one line. It ships as `author:@me`
   because every other instrument on this panel is personal — this account's
   quota, this account's models, this body. `org:boringstackai` reads five times
   higher and means team velocity instead; nothing else in the card cares.
-- **The window is queried in UTC dates but bucketed in local days**, with a
-  day of slack on the query. The columns have to be the user's days: a column
-  labelled `WED` that ran 10am Wed to 10am Thu is worse than no chart.
-- **Newest-first, capped at 3 pages.** 300 merges inside the window is far
-  above the ~9/day this account runs at, but if it ever overflows it drops the
-  *oldest* days and never the 24h figure — and it warns on stderr rather than
-  quietly reading low.
+- **In queue** is how many of the open PRs are in a GitHub merge queue, out of
+  all open PRs, drafts included: `1 / 12 open`. It is two more searches,
+  `is:open` and `is:open is:queued`, read for their `total_count` only.
+- **Merges are bucketed in local days.** The columns have to be the user's
+  days: a column labelled `WED` that ran 10am Wed to 10am Thu is worse than no
+  chart.
+- **The history has no cap and is never pruned.** The first run reads the last
+  eight days; after that the file only grows. Every poll re-reads the previous
+  day, because a merge can take a while to reach GitHub's search index, and PR
+  ids keep the overlap from counting twice. Delete the file to rebuild it. A
+  changed `PR_SCOPE` or a longer `PR_WINDOW_DAYS` rebuilds it by itself.
+- **GitHub serves at most 1,000 results per search**, so a range holding more is
+  split in half until each part fits. If GitHub returns a partial list, the
+  sync point does not move and the next poll reads the same range again.
+- **Numerals shrink to fit.** The 24h count takes the width the week total
+  leaves, so a third digit makes it smaller instead of drawing over its
+  neighbour. The agent count and the histogram's day counts do the same.
 - **Today is the last column and the only partial one**, so it is the only one
   marked: a cursor under its weekday label, the way a cluster marks the live
   reading. Without it the rightmost column looks like a collapse in throughput
@@ -636,8 +648,10 @@ Without the account-id header the endpoint returns 403.
 
 **GitHub** — `GET https://api.github.com/search/issues` (see the merge card
 above). `Authorization: Bearer <gh auth token>`. The search endpoint allows 30
-requests/minute authenticated; the collector's 180s TTL makes at most one call
-every three minutes.
+requests/minute authenticated. The collector's 180s TTL means one poll every
+three minutes, and a poll is one request per 100 PRs merged in the last day plus
+two for the queue. The first run, or one after a long gap, also reads the days it
+missed.
 
 ## Why /usr/bin/curl and not urllib
 

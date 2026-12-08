@@ -129,7 +129,16 @@ struct Card: Decodable {
     let mergedWindow: Int?
     let days: [DayCount]
     let lastMergedAt: Int?
+    /// Merge card only. Open PRs, and how many of them are in a merge queue.
+    let openCount: Int?
+    let queuedCount: Int?
     let activeTotal: Int?
+
+    /// "1 / 12": queued out of open, or nil before the first reading.
+    var queueText: String? {
+        guard let queuedCount, let openCount else { return nil }
+        return "\(queuedCount) / \(openCount)"
+    }
 
     var isModels: Bool { kind == "models" }
     var isLocal: Bool { kind == "local" }
@@ -143,6 +152,8 @@ struct Card: Decodable {
         case merged24h = "merged_24h"
         case mergedWindow = "merged_window"
         case lastMergedAt = "last_merged_at"
+        case openCount = "open_count"
+        case queuedCount = "queued_count"
         case activeTotal = "active_total"
     }
 
@@ -162,6 +173,8 @@ struct Card: Decodable {
         mergedWindow = try container.decodeIfPresent(Int.self, forKey: .mergedWindow)
         days = try container.decodeIfPresent([DayCount].self, forKey: .days) ?? []
         lastMergedAt = try container.decodeIfPresent(Int.self, forKey: .lastMergedAt)
+        openCount = try container.decodeIfPresent(Int.self, forKey: .openCount)
+        queuedCount = try container.decodeIfPresent(Int.self, forKey: .queuedCount)
         activeTotal = try container.decodeIfPresent(Int.self, forKey: .activeTotal)
     }
 }
@@ -385,6 +398,17 @@ enum SevenSegment {
         var gap: CGFloat = 1.5
         var slant: CGFloat = 0.08   // italic lean, as real clusters have
         var spacing: CGFloat = 5
+
+        /// The same digit, shrunk only as far as `text` needs to fit `limit`.
+        /// Counts have no ceiling, so a box sized for two digits meets a third.
+        func fitted(_ text: String, within limit: CGFloat) -> Metrics {
+            let full = SevenSegment.width(text, metrics: self)
+            guard full > limit, limit > 0 else { return self }
+            let scale = limit / full
+            return Metrics(width: width * scale, height: height * scale,
+                           thickness: thickness * scale, gap: gap * scale,
+                           slant: slant, spacing: spacing * scale)
+        }
     }
 
     /// Tapered bar, mitred at both ends — the classic segment silhouette.
@@ -668,7 +692,7 @@ final class PanelView: ThemeView {
 
     private func prsHeight(_ card: Card) -> CGFloat {
         guard card.merged24h != nil || !card.days.isEmpty else { return 14 }
-        var height = 2 * (Style.meterLabel.pointSize + 2)
+        var height = 3 * (Style.meterLabel.pointSize + 2)
         if !card.days.isEmpty {
             height += Style.headGap + Style.chartHeight + Style.labelGap
                 + Style.sub.pointSize
@@ -840,12 +864,13 @@ final class PanelView: ThemeView {
             return y + 14
         }
 
-        for (label, value) in [("last 24h", card.merged24h),
-                               ("last 7 days", card.mergedWindow)] {
+        for (label, value) in [("last 24h", card.merged24h.map(String.init)),
+                               ("last 7 days", card.mergedWindow.map(String.init)),
+                               ("in queue / open", card.queueText)] {
             drawText(label, font: Style.meterLabel,
                      color: Style.secondary.withAlphaComponent(0.62 * dim),
                      at: NSPoint(x: left, y: y))
-            let text = NSAttributedString(string: value.map(String.init) ?? "--", attributes: [
+            let text = NSAttributedString(string: value ?? "--", attributes: [
                 .font: Style.pct,
                 .foregroundColor: Style.primary.withAlphaComponent(0.92 * dim),
             ])
@@ -1061,12 +1086,13 @@ enum VFD {
     /// beside the source lamps — so the two would collide on the same surface.
     static let red = NSColor(srgbRed: 0xFF / 255, green: 0x4A / 255, blue: 0x3D / 255, alpha: 1)
 
-    /// Reward colours for the merge histogram, and used nowhere else. Neither
-    /// carries status: nothing on this panel goes neon or violet to warn you,
-    /// so they cannot be mistaken for the amber/red/magenta that do.
+    /// Reward colours for the merge histogram, and used nowhere else. None
+    /// carries status: nothing on this panel goes neon, violet, electric blue
+    /// or gold to warn you. Gold is a lemon yellow to stay clear of amber.
     static let neon = NSColor(srgbRed: 0x4B / 255, green: 0xFF / 255, blue: 0x7A / 255, alpha: 1)
     static let violet = NSColor(srgbRed: 0xB4 / 255, green: 0x6B / 255, blue: 0xFF / 255, alpha: 1)
-    static let violetSpark = NSColor(srgbRed: 0xF0 / 255, green: 0xDC / 255, blue: 0xFF / 255, alpha: 1)
+    static let electric = NSColor(srgbRed: 0x3D / 255, green: 0x8B / 255, blue: 0xFF / 255, alpha: 1)
+    static let gold = NSColor(srgbRed: 0xFF / 255, green: 0xF0 / 255, blue: 0x4A / 255, alpha: 1)
 
     /// Model-mix palette. Deliberately contains no amber and no magenta: those
     /// two carry status here, and a model colour that looks like an alarm is a
@@ -1154,6 +1180,9 @@ final class ClusterView: ThemeView {
                                                gap: 1.0, slant: 0.09, spacing: 3.8)
     private let countSeg = SevenSegment.Metrics(width: 29, height: 48, thickness: 6.2,
                                                 gap: 1.7, slant: 0.09, spacing: 7)
+    // Three quarters of `countSeg`: the merge box has two rows under its digits.
+    private let mergeSeg = SevenSegment.Metrics(width: 22, height: 36, thickness: 4.7,
+                                                gap: 1.3, slant: 0.09, spacing: 5.3)
 
     override func draw(_ dirtyRect: NSRect) {
         guard let snapshot else {
@@ -1820,9 +1849,10 @@ final class ClusterView: ThemeView {
         drawLamps(snapshot, in: box)
     }
 
-    /// Trip-meter counter: merges in the last rolling 24 hours, with the week
-    /// total and the time since the last merge under it. A count has no ceiling,
-    /// so no bar is drawn here — the histogram beside it carries the shape.
+    /// Trip-meter counter: merges in the last rolling 24 hours beside the week
+    /// total, then the open PRs waiting in a merge queue and the time since the
+    /// last merge. A count has no ceiling, so no bar is drawn here — the
+    /// histogram beside it carries the shape.
     private func drawMergeCounter(_ snapshot: Snapshot, in box: NSRect) {
         let card = snapshot.card("prs")
         let dim = alpha(card)
@@ -1834,24 +1864,34 @@ final class ClusterView: ThemeView {
 
         // Leading blank, as on the hero: a one-digit count keeps the tens cell
         // dark rather than padding it with a zero.
+        // Both numerals stand on one baseline with their labels under them. The
+        // week total takes the width it needs and the 24h count gets the rest.
+        let baseline = box.minY + 50
+        let weekText = card?.mergedWindow.map(String.init) ?? "--"
+        let weekWidth = SevenSegment.width(weekText, metrics: tinySeg)
+        SevenSegment.draw(weekText,
+                          at: NSPoint(x: right - weekWidth, y: baseline - tinySeg.height),
+                          metrics: tinySeg, lit: VFD.cyan.withAlphaComponent(dim),
+                          unlit: SevenSegment.ghost(VFD.cyan, metrics: tinySeg))
+        Gauge.label("7d", at: NSPoint(x: right, y: baseline + 4), font: capsTiny,
+                    color: VFD.label.withAlphaComponent(0.7 * dim), alignRight: true)
+
         let text = card?.merged24h.map { String(format: "%2d", $0) } ?? "--"
-        SevenSegment.draw(text, at: NSPoint(x: x, y: box.minY + 16), metrics: countSeg,
+        let daySeg = mergeSeg.fitted(text, within: right - weekWidth - 12 - x)
+        SevenSegment.draw(text, at: NSPoint(x: x, y: baseline - daySeg.height), metrics: daySeg,
                           lit: VFD.cyan.withAlphaComponent(dim),
-                          unlit: SevenSegment.ghost(VFD.cyan, metrics: countSeg))
-        Gauge.label("24h", at: NSPoint(x: x, y: box.minY + 68), font: capsTiny,
+                          unlit: SevenSegment.ghost(VFD.cyan, metrics: daySeg))
+        Gauge.label("24h", at: NSPoint(x: x, y: baseline + 4), font: capsTiny,
                     color: VFD.label.withAlphaComponent(0.7 * dim))
 
-        // Week total as a trip-computer cell, right-aligned against the counter.
-        Gauge.label("7d", at: NSPoint(x: right, y: box.minY + 18), font: capsTiny,
-                    color: VFD.label.withAlphaComponent(0.6 * dim), alignRight: true)
-        let weekText = card?.mergedWindow.map(String.init) ?? "--"
-        let weekWidth = SevenSegment.width(weekText, metrics: rowSeg)
-        SevenSegment.draw(weekText, at: NSPoint(x: right - weekWidth, y: box.minY + 30),
-                          metrics: rowSeg, lit: VFD.cyan.withAlphaComponent(dim),
-                          unlit: SevenSegment.ghost(VFD.cyan, metrics: rowSeg))
-
         VFD.hairline.withAlphaComponent(0.55 * dim).setFill()
-        NSRect(x: x, y: box.minY + 86, width: right - x, height: 1).fill()
+        NSRect(x: x, y: box.minY + 70, width: right - x, height: 1).fill()
+
+        Gauge.label("in queue", at: NSPoint(x: x, y: box.minY + 76), font: capsTiny,
+                    color: VFD.label.withAlphaComponent(0.55 * dim))
+        Gauge.label(card?.queueText.map { "\($0) open" } ?? "—",
+                    at: NSPoint(x: right, y: box.minY + 76), font: capsSmall,
+                    color: VFD.label.withAlphaComponent(dim), alignRight: true)
 
         Gauge.label("last", at: NSPoint(x: x, y: box.minY + 93), font: capsTiny,
                     color: VFD.label.withAlphaComponent(0.55 * dim))
@@ -1867,10 +1907,12 @@ final class ClusterView: ThemeView {
         title("agents", in: box, dim: dim, tag: state?.0 ?? "live", tagColor: state?.1)
 
         let total = card?.activeTotal.map(String.init) ?? "--"
-        let width = SevenSegment.width(total, metrics: countSeg)
-        SevenSegment.draw(total, at: NSPoint(x: box.midX - width / 2, y: box.minY + 18),
-                          metrics: countSeg, lit: VFD.cyan.withAlphaComponent(dim),
-                          unlit: SevenSegment.ghost(VFD.cyan, metrics: countSeg))
+        let seg = countSeg.fitted(total, within: box.width - 24)
+        let width = SevenSegment.width(total, metrics: seg)
+        SevenSegment.draw(total, at: NSPoint(x: box.midX - width / 2,
+                                             y: box.minY + 18 + countSeg.height - seg.height),
+                          metrics: seg, lit: VFD.cyan.withAlphaComponent(dim),
+                          unlit: SevenSegment.ghost(VFD.cyan, metrics: seg))
         Gauge.label("active", at: NSPoint(x: box.minX + 12, y: box.minY + 70),
                     font: capsTiny, color: VFD.label.withAlphaComponent(0.7 * dim))
 
@@ -1912,11 +1954,14 @@ final class ClusterView: ThemeView {
         let peak = days.map(\.count).max() ?? 0
 
         // An absolute ladder: red under 10, ordinary cyan through the middle,
-        // then neon over 20 and sparkling violet over 30. Today is judged on
-        // the same scale as the rest — it is half a day, so it starts red and
-        // climbs, which is why its column also carries the cursor marking it
-        // as the one not yet comparable to the six beside it.
+        // then neon over 20, violet over 30, electric blue over 50 and gold
+        // over 75, sparkling from violet up. Today is judged on the same scale
+        // as the rest — it is half a day, so it starts red and climbs, which is
+        // why its column also carries the cursor marking it as the one not yet
+        // comparable to the six beside it.
         func colour(_ count: Int) -> NSColor {
+            if count > 75 { return VFD.gold }
+            if count > 50 { return VFD.electric }
             if count > 30 { return VFD.violet }
             if count > 20 { return VFD.neon }
             if count < 10 { return VFD.red }
@@ -1946,6 +1991,8 @@ final class ClusterView: ThemeView {
             return
         }
 
+        // Sized once from the peak, the longest count, so the row stays even.
+        let countDigits = tinySeg.fitted(String(peak), within: columnWidth - 8)
         for (index, day) in days.enumerated() {
             let centre = left + (CGFloat(index) + 0.5) * columnWidth
             let isToday = index == days.count - 1
@@ -1957,8 +2004,8 @@ final class ClusterView: ThemeView {
                       fraction: peak > 0 ? Double(day.count) / Double(peak) : 0,
                       lit: lit.withAlphaComponent(dim),
                       unlit: VFD.cyan.withAlphaComponent(0.10), gap: 2.2, vertical: true)
-            if lit == VFD.violet {
-                sparkle(column, segments: 8, gap: 2.2,
+            if day.count > 30 {
+                sparkle(column, colour: lit, segments: 8, gap: 2.2,
                         litCount: peak > 0
                             ? max(1, Int((8 * Double(day.count) / Double(peak)).rounded()))
                             : 0,
@@ -1966,11 +2013,11 @@ final class ClusterView: ThemeView {
             }
 
             let text = String(day.count)
-            let width = SevenSegment.width(text, metrics: tinySeg)
+            let width = SevenSegment.width(text, metrics: countDigits)
             SevenSegment.draw(text, at: NSPoint(x: centre - width / 2, y: top + barHeight + 8),
-                              metrics: tinySeg,
+                              metrics: countDigits,
                               lit: lit.withAlphaComponent((day.count == 0 ? 0.35 : 1) * dim),
-                              unlit: SevenSegment.ghost(VFD.cyan, metrics: tinySeg))
+                              unlit: SevenSegment.ghost(VFD.cyan, metrics: countDigits))
 
             let labelWidth = Gauge.label(day.label, at: NSPoint(x: 0, y: -200),
                                          font: capsTiny, color: .clear)
@@ -1987,23 +2034,24 @@ final class ClusterView: ThemeView {
     }
 
     /// Glitter on a column that cleared 30: a couple of its segments are
-    /// repainted near-white. The seed is derived from the reading rather than
+    /// repainted as a near-white tint of its colour. The seed is derived from the reading rather than
     /// taken at random, so the same snapshot always sparkles the same way —
     /// the panel redraws every 30s, and segments twinkling on an unchanged
     /// number would read as data moving when it had not.
-    private func sparkle(_ column: NSRect, segments: Int, gap: CGFloat,
+    private func sparkle(_ column: NSRect, colour: NSColor, segments: Int, gap: CGFloat,
                          litCount: Int, seed: Int, dim: CGFloat) {
         guard litCount > 0 else { return }
         let span = column.height - CGFloat(segments - 1) * gap
         let size = span / CGFloat(segments)
         guard size > 0 else { return }
+        let spark = colour.blended(withFraction: 0.8, of: .white) ?? .white
 
         var state = UInt64(truncatingIfNeeded: seed) &* 6364136223846793005 &+ 1442695040888963407
         for _ in 0..<min(2, litCount) {
             state = state &* 6364136223846793005 &+ 1442695040888963407
             let index = Int(state >> 33) % litCount
             let offset = CGFloat(index) * (size + gap)
-            VFD.violetSpark.withAlphaComponent(0.95 * dim).setFill()
+            spark.withAlphaComponent(0.95 * dim).setFill()
             NSRect(x: column.minX, y: column.maxY - offset - size,
                    width: column.width, height: size).fill()
         }
